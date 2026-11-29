@@ -101,7 +101,7 @@ return new class extends Migration
             $table->id();
             $table->string('title');
             $table->string('type')->default('seasonal');
-            $table->string('image_url');
+            $table->string('image_url')->nullable();
             $table->text('description')->nullable();
             $table->boolean('active')->default(true);
             $table->json('data')->nullable();
