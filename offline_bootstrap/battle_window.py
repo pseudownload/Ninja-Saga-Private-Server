@@ -4,7 +4,7 @@ import sqlite3
 import tkinter as tk
 from tkinter import ttk
 
-from .battle import Action, BattleError, Outcome, REWARD_GOLD, REWARD_XP
+from .battle import Action, BattleError, Outcome
 from .store import SaveError
 
 
@@ -15,7 +15,7 @@ class BattleWindow(tk.Toplevel):
         self.save_win = save_win
         self.on_close = on_close
         self.log_offset = 0
-        self.title("Training Ring")
+        self.title(battle.encounter.title)
         self.transient(parent.winfo_toplevel())
         self.minsize(580, 425)
         self.protocol("WM_DELETE_WINDOW", self.close)
@@ -104,7 +104,10 @@ class BattleWindow(tk.Toplevel):
             self.retry.pack(side="left", before=self.back, padx=(0, 4))
             self.retry.focus_set()
         else:
-            text = f"Victory. Saved {REWARD_XP} XP and {REWARD_GOLD} gold."
+            encounter = self.battle.encounter
+            text = f"Victory. Saved {encounter.xp} XP and {encounter.gold} gold."
+            if encounter.promoted_rank:
+                text += f" Promoted to {encounter.promoted_rank.title()}."
             if not first_clear:
                 text = "Victory. First-clear rewards were already claimed."
             self.result.configure(text=text)

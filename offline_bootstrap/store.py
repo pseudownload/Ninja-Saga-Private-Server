@@ -8,7 +8,11 @@ from pathlib import Path
 import re
 import sqlite3
 
-from .battle import MISSION_ID, REWARD_GOLD, REWARD_XP
+from .battle import Battle, TRAINING
+from .progression import (
+    ATTRIBUTES, DIVISIONS, POINTS_PER_LEVEL, STUDIES, UPGRADE_COSTS,
+    XP_THRESHOLDS, has_rank, level_for_xp,
+)
 
 DATA = Path(__file__).resolve().parents[1] / "data"
 SCHEMA_VERSION = 1
@@ -34,6 +38,10 @@ class Character:
     xp: int
     rank_id: str
     tutorial_step: str | None
+    free_attribute_points: int
+
+
+CHARACTER_FIELDS = "character_id, name, level, xp, rank_id, tutorial_step, free_attribute_points"
 
 
 def catalog_revision():
@@ -108,6 +116,7 @@ class SaveStore:
             if not populated:
                 initialize(self.connection, revision, schema)
             validate_save(self.connection, revision)
+            self.reconcile_training_clear()
         except Exception:
             self.connection.close()
             raise
@@ -130,11 +139,35 @@ class SaveStore:
 
     def characters(self, profile_id):
         rows = self.connection.execute(
-            """SELECT character_id, name, level, xp, rank_id, tutorial_step
-               FROM characters WHERE profile_id = ? ORDER BY character_id""",
+            f"SELECT {CHARACTER_FIELDS} FROM characters WHERE profile_id = ? ORDER BY character_id",
             (profile_id,),
         )
         return [Character(*row) for row in rows]
+
+    def character(self, profile_id, character_id):
+        row = self.connection.execute(
+            f"SELECT {CHARACTER_FIELDS} FROM characters WHERE profile_id = ? AND character_id = ?",
+            (profile_id, character_id),
+        ).fetchone()
+        if row is None:
+            raise SaveError("This character is no longer in the selected profile.")
+        return Character(*row)
+
+    def reconcile_training_clear(self):
+        """Apply the level and points earned by a pre-progression Training Ring clear."""
+        criteria = """WHERE level = 1 AND rank_id = 'trainee' AND xp >= ?
+                      AND EXISTS (SELECT 1 FROM mission_progress AS progress
+                          WHERE progress.character_id = characters.character_id
+                            AND progress.mission_id = ? AND progress.completion_count > 0)"""
+        parameters = (XP_THRESHOLDS[1], TRAINING.mission_id)
+        if self.connection.execute(
+            "SELECT 1 FROM characters " + criteria + " LIMIT 1", parameters
+        ).fetchone():
+            with self.connection:
+                self.connection.execute(
+                    "UPDATE characters SET level = 2, free_attribute_points = free_attribute_points + ? "
+                    + criteria, (POINTS_PER_LEVEL, *parameters),
+                )
 
     def create_character(self, profile_id, name):
         with self.connection:
@@ -166,38 +199,155 @@ class SaveStore:
         )
         return dict(rows)
 
+    def division(self, character_id):
+        row = self.connection.execute(
+            """SELECT selection_id FROM character_specializations
+               WHERE character_id = ? AND branch = 'division' ORDER BY selection_id LIMIT 1""",
+            (character_id,),
+        ).fetchone()
+        return row[0] if row else None
+
+    def study_levels(self, character_id):
+        rows = self.connection.execute(
+            "SELECT branch, skill_id, skill_level FROM character_advanced_skills WHERE character_id = ?",
+            (character_id,),
+        )
+        return {
+            identifier: level
+            for branch, identifier, level in rows
+            if identifier in STUDIES and branch == STUDIES[identifier].branch
+        }
+
+    def gold(self, character_id):
+        row = self.connection.execute(
+            "SELECT amount FROM character_currencies WHERE character_id = ? AND currency_id = 'gold'",
+            (character_id,),
+        ).fetchone()
+        return row[0] if row else 0
+
+    @staticmethod
+    def check_encounter(character, encounter):
+        if character.tutorial_step == ORIENTATION:
+            raise SaveError("Finish orientation before starting an encounter.")
+        if character.level < encounter.required_level or (
+            encounter.required_rank is not None and character.rank_id != encounter.required_rank
+        ):
+            raise SaveError("This character does not meet the trial requirements.")
+
+    def start_battle(self, profile_id, character_id, encounter):
+        with self.connection:
+            self.connection.execute("BEGIN")
+            character = self.character(profile_id, character_id)
+            self.check_encounter(character, encounter)
+            attributes = self.battle_attributes(profile_id, character_id)
+            division = self.division(character_id)
+            studies = self.study_levels(character_id)
+
+        if division in DIVISIONS:
+            attribute, bonus = DIVISIONS[division]
+            attributes[attribute] = attributes.get(attribute, 0) + bonus
+        for study_id, level in studies.items():
+            attribute = STUDIES[study_id].attribute
+            attributes[attribute] = attributes.get(attribute, 0) + level
+        return Battle(character.name, character.level, attributes, encounter)
+
+    def spend_attribute(self, profile_id, character_id, attribute):
+        if attribute not in ATTRIBUTES:
+            raise SaveError("Unknown attribute.")
+        with self.connection:
+            spent = self.connection.execute(
+                """UPDATE characters SET free_attribute_points = free_attribute_points - 1
+                   WHERE character_id = ? AND profile_id = ? AND free_attribute_points >= 1""",
+                (character_id, profile_id),
+            )
+            if spent.rowcount != 1:
+                raise SaveError("No attribute point is available for this character.")
+            self.connection.execute(
+                """INSERT INTO character_attributes VALUES (?, ?, 1)
+                   ON CONFLICT (character_id, attribute_id) DO UPDATE SET points = points + 1""",
+                (character_id, attribute),
+            )
+
+    def choose_division(self, profile_id, character_id, division):
+        if division not in DIVISIONS:
+            raise SaveError("Unknown division.")
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            character = self.character(profile_id, character_id)
+            if not has_rank(character.rank_id, "wayfarer"):
+                raise SaveError("Reach Wayfarer to choose a division.")
+            if self.division(character_id) is not None:
+                raise SaveError("A division has already been selected.")
+            self.connection.execute(
+                "INSERT INTO character_specializations VALUES (?, 'division', ?)",
+                (character_id, division),
+            )
+
+    def upgrade_study(self, profile_id, character_id, study_id):
+        study = STUDIES.get(study_id)
+        if study is None:
+            raise SaveError("Unknown study.")
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            character = self.character(profile_id, character_id)
+            if not has_rank(character.rank_id, study.rank):
+                raise SaveError(f"Reach {study.rank.title()} to unlock {study.title}.")
+            level = self.study_levels(character_id).get(study_id, 0)
+            if level >= len(UPGRADE_COSTS):
+                raise SaveError(f"{study.title} is already at its highest level.")
+            spent = self.connection.execute(
+                """UPDATE character_currencies SET amount = amount - ?
+                   WHERE character_id = ? AND currency_id = 'gold' AND amount >= ?""",
+                (UPGRADE_COSTS[level], character_id, UPGRADE_COSTS[level]),
+            )
+            if spent.rowcount != 1:
+                raise SaveError("There is insufficient gold for this upgrade.")
+            self.connection.execute(
+                """INSERT INTO character_advanced_skills VALUES (?, ?, ?, 1)
+                   ON CONFLICT (character_id, branch, skill_id)
+                   DO UPDATE SET skill_level = skill_level + 1""",
+                (character_id, study.branch, study_id),
+            )
+
     def claim_training_victory(self, profile_id, character_id):
+        return self.claim_victory(profile_id, character_id, TRAINING)
+
+    def claim_victory(self, profile_id, character_id, encounter):
         """Claim a first clear. Every write succeeds or rolls back together."""
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
-            owner = self.connection.execute(
-                "SELECT 1 FROM characters WHERE profile_id = ? AND character_id = ?",
-                (profile_id, character_id),
-            ).fetchone()
-            if owner is None:
-                raise SaveError("This character is no longer in the selected profile.")
-
-            completion = self.connection.execute(
+            character = self.character(profile_id, character_id)
+            if self.connection.execute(
+                """SELECT 1 FROM mission_progress
+                   WHERE character_id = ? AND mission_id = ? AND completion_count > 0""",
+                (character_id, encounter.mission_id),
+            ).fetchone():
+                return False
+            self.check_encounter(character, encounter)
+            self.connection.execute(
                 """INSERT INTO mission_progress
                        (character_id, mission_id, completion_count, last_completed_utc)
                    VALUES (?, ?, 1, ?)
                    ON CONFLICT (character_id, mission_id) DO UPDATE
                      SET completion_count = 1, last_completed_utc = excluded.last_completed_utc
                    WHERE mission_progress.completion_count = 0""",
-                (character_id, MISSION_ID, datetime.now(timezone.utc).isoformat()),
+                (character_id, encounter.mission_id, datetime.now(timezone.utc).isoformat()),
             )
-            if completion.rowcount == 0:
-                return False
-
+            xp = character.xp + encounter.xp
+            if xp > 2**63 - 1:
+                raise SaveError("The experience award exceeds the save format's limit.")
+            level = max(character.level, level_for_xp(xp))
+            earned_points = (level - character.level) * POINTS_PER_LEVEL
             self.connection.execute(
-                "UPDATE characters SET xp = xp + ? WHERE character_id = ?",
-                (REWARD_XP, character_id),
+                """UPDATE characters SET xp = ?, level = ?, rank_id = ?,
+                       free_attribute_points = free_attribute_points + ? WHERE character_id = ?""",
+                (xp, level, encounter.promoted_rank or character.rank_id, earned_points, character_id),
             )
             self.connection.execute(
                 """INSERT INTO character_currencies (character_id, currency_id, amount)
                    VALUES (?, 'gold', ?)
                    ON CONFLICT (character_id, currency_id) DO UPDATE
                      SET amount = character_currencies.amount + excluded.amount""",
-                (character_id, REWARD_GOLD),
+                (character_id, encounter.gold),
             )
         return True

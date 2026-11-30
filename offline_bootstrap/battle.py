@@ -35,6 +35,24 @@ class Stats:
     agility: int
 
 
+@dataclass(frozen=True)
+class Encounter:
+    mission_id: str
+    title: str
+    enemy: str
+    stats: Stats
+    xp: int
+    gold: int
+    required_level: int = 1
+    required_rank: str | None = None
+    promoted_rank: str | None = None
+
+
+TRAINING = Encounter(
+    MISSION_ID, "Training Ring", "Glass Sentinel", Stats(44, 10, 5, 8), REWARD_XP, REWARD_GOLD
+)
+
+
 @dataclass
 class Combatant:
     name: str
@@ -79,12 +97,13 @@ def player_stats(level, attributes):
 
 
 class Battle:
-    def __init__(self, player_name, level, attributes):
+    def __init__(self, player_name, level, attributes, encounter=TRAINING):
+        self.encounter = encounter
         self.player = Combatant(player_name, player_stats(level, attributes))
-        self.enemy = Combatant("Glass Sentinel", Stats(hp=44, cp=10, power=5, agility=8))
+        self.enemy = Combatant(encounter.enemy, encounter.stats)
         self.enemy_turns = 0
         self.outcome = None
-        self.log = ["Training Ring · Defeat the Glass Sentinel."]
+        self.log = [f"{encounter.title} · Defeat {encounter.enemy}."]
         self.advance()
 
     def can_use(self, action):
@@ -98,7 +117,7 @@ class Battle:
             raise BattleError("That action is unavailable.")
         if action is Action.RUN:
             self.outcome = Outcome.FLED
-            self.log.append(f"{self.player.name} left the ring.")
+            self.log.append(f"{self.player.name} left the encounter.")
             return
 
         self.perform(self.player, self.enemy, action)

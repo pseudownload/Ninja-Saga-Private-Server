@@ -9,8 +9,9 @@ import sys
 import tkinter as tk
 from tkinter import ttk
 
-from .battle import Battle
+from .battle import TRAINING
 from .battle_window import BattleWindow
+from .progression_window import ProgressionWindow
 from .store import ORIENTATION, READY, SaveError, SaveStore
 
 
@@ -53,7 +54,9 @@ class BootstrapWindow(ttk.Frame):
         )
         self.orientation_button.pack(side="left", padx=(0, 6))
         self.training_button = ttk.Button(actions, text="Training Ring", command=self.open_training)
-        self.training_button.pack(side="left")
+        self.training_button.pack(side="left", padx=(0, 6))
+        self.progression_button = ttk.Button(actions, text="Progression", command=self.open_progression)
+        self.progression_button.pack(side="left")
 
         self.status = ttk.Label(self, wraplength=510)
         self.status.grid(row=2, column=0, columnspan=2, sticky="w", pady=(10, 0))
@@ -131,6 +134,7 @@ class BootstrapWindow(ttk.Frame):
         self.summary.configure(text=text)
         self.orientation_button.configure(state="normal" if pending else "disabled")
         self.training_button.configure(state="normal" if character and not pending else "disabled")
+        self.progression_button.configure(state="normal" if character and not pending else "disabled")
 
     def run_action(self, action, success=""):
         try:
@@ -180,8 +184,7 @@ class BootstrapWindow(ttk.Frame):
             return
 
         def launch():
-            attributes = self.store.battle_attributes(profile.profile_id, character.character_id)
-            battle = Battle(character.name, character.level, attributes)
+            battle = self.store.start_battle(profile.profile_id, character.character_id, TRAINING)
 
             def save_win():
                 return self.store.claim_training_victory(profile.profile_id, character.character_id)
@@ -192,6 +195,19 @@ class BootstrapWindow(ttk.Frame):
             BattleWindow(self, battle, save_win, refresh)
 
         self.run_action(launch)
+
+    def open_progression(self):
+        profile = self.selected(self.profile_list, self.profile_rows)
+        character = self.selected(self.character_list, self.character_rows)
+        if profile is None or character is None or character.tutorial_step == ORIENTATION:
+            return
+
+        def refresh():
+            self.run_action(lambda: self.refresh_characters(character.character_id))
+
+        self.run_action(lambda: ProgressionWindow(
+            self, self.store, profile.profile_id, character.character_id, refresh
+        ))
 
 
 def main():
