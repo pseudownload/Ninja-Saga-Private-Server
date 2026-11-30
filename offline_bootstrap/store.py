@@ -2,10 +2,13 @@
 
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
 import sqlite3
+
+from .battle import MISSION_ID, REWARD_GOLD, REWARD_XP
 
 DATA = Path(__file__).resolve().parents[1] / "data"
 SCHEMA_VERSION = 1
@@ -153,3 +156,48 @@ class SaveStore:
             )
             if result.rowcount != 1:
                 raise SaveError("This character no longer has a pending orientation.")
+
+    def battle_attributes(self, profile_id, character_id):
+        rows = self.connection.execute(
+            """SELECT attribute_id, points FROM character_attributes
+               JOIN characters USING (character_id)
+               WHERE profile_id = ? AND character_id = ?""",
+            (profile_id, character_id),
+        )
+        return dict(rows)
+
+    def claim_training_victory(self, profile_id, character_id):
+        """Claim a first clear. Every write succeeds or rolls back together."""
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            owner = self.connection.execute(
+                "SELECT 1 FROM characters WHERE profile_id = ? AND character_id = ?",
+                (profile_id, character_id),
+            ).fetchone()
+            if owner is None:
+                raise SaveError("This character is no longer in the selected profile.")
+
+            completion = self.connection.execute(
+                """INSERT INTO mission_progress
+                       (character_id, mission_id, completion_count, last_completed_utc)
+                   VALUES (?, ?, 1, ?)
+                   ON CONFLICT (character_id, mission_id) DO UPDATE
+                     SET completion_count = 1, last_completed_utc = excluded.last_completed_utc
+                   WHERE mission_progress.completion_count = 0""",
+                (character_id, MISSION_ID, datetime.now(timezone.utc).isoformat()),
+            )
+            if completion.rowcount == 0:
+                return False
+
+            self.connection.execute(
+                "UPDATE characters SET xp = xp + ? WHERE character_id = ?",
+                (REWARD_XP, character_id),
+            )
+            self.connection.execute(
+                """INSERT INTO character_currencies (character_id, currency_id, amount)
+                   VALUES (?, 'gold', ?)
+                   ON CONFLICT (character_id, currency_id) DO UPDATE
+                     SET amount = character_currencies.amount + excluded.amount""",
+                (character_id, REWARD_GOLD),
+            )
+        return True

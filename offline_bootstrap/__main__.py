@@ -9,6 +9,8 @@ import sys
 import tkinter as tk
 from tkinter import ttk
 
+from .battle import Battle
+from .battle_window import BattleWindow
 from .store import ORIENTATION, READY, SaveError, SaveStore
 
 
@@ -44,10 +46,14 @@ class BootstrapWindow(ttk.Frame):
         details.columnconfigure(0, weight=1)
         self.summary = ttk.Label(details, text="Select a character to open its save.", wraplength=510)
         self.summary.grid(row=0, column=0, sticky="w")
+        actions = ttk.Frame(details)
+        actions.grid(row=1, column=0, sticky="w", pady=(8, 0))
         self.orientation_button = ttk.Button(
-            details, text="Finish orientation", command=self.finish_orientation
+            actions, text="Finish orientation", command=self.finish_orientation
         )
-        self.orientation_button.grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.orientation_button.pack(side="left", padx=(0, 6))
+        self.training_button = ttk.Button(actions, text="Training Ring", command=self.open_training)
+        self.training_button.pack(side="left")
 
         self.status = ttk.Label(self, wraplength=510)
         self.status.grid(row=2, column=0, columnspan=2, sticky="w", pady=(10, 0))
@@ -124,6 +130,7 @@ class BootstrapWindow(ttk.Frame):
                 text += "\nOrientation complete."
         self.summary.configure(text=text)
         self.orientation_button.configure(state="normal" if pending else "disabled")
+        self.training_button.configure(state="normal" if character and not pending else "disabled")
 
     def run_action(self, action, success=""):
         try:
@@ -165,6 +172,26 @@ class BootstrapWindow(ttk.Frame):
             self.refresh_characters(character.character_id)
 
         self.run_action(finish, "Orientation progress saved.")
+
+    def open_training(self):
+        profile = self.selected(self.profile_list, self.profile_rows)
+        character = self.selected(self.character_list, self.character_rows)
+        if profile is None or character is None or character.tutorial_step == ORIENTATION:
+            return
+
+        def launch():
+            attributes = self.store.battle_attributes(profile.profile_id, character.character_id)
+            battle = Battle(character.name, character.level, attributes)
+
+            def save_win():
+                return self.store.claim_training_victory(profile.profile_id, character.character_id)
+
+            def refresh():
+                self.run_action(lambda: self.refresh_characters(character.character_id))
+
+            BattleWindow(self, battle, save_win, refresh)
+
+        self.run_action(launch)
 
 
 def main():
