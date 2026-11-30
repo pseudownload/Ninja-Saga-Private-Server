@@ -97,9 +97,13 @@ def player_stats(level, attributes):
 
 
 class Battle:
-    def __init__(self, player_name, level, attributes, encounter=TRAINING):
+    def __init__(self, player_name, level, attributes, encounter=TRAINING, carry=None):
         self.encounter = encounter
         self.player = Combatant(player_name, player_stats(level, attributes))
+        if carry is not None:
+            hp, cp = carry
+            self.player.hp = min(hp, self.player.stats.hp)
+            self.player.cp = min(cp, self.player.stats.cp)
         self.enemy = Combatant(encounter.enemy, encounter.stats)
         self.enemy_turns = 0
         self.outcome = None

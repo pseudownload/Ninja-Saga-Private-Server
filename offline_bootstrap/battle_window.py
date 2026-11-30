@@ -1,4 +1,4 @@
-"""Tk controls and result display for the original Training Ring."""
+"""Tk battle controls and result display."""
 
 import sqlite3
 import tkinter as tk
@@ -9,11 +9,12 @@ from .store import SaveError
 
 
 class BattleWindow(tk.Toplevel):
-    def __init__(self, parent, battle, save_win, on_close):
+    def __init__(self, parent, battle, save_win, on_close, *, victory_text=None):
         super().__init__(parent)
         self.battle = battle
         self.save_win = save_win
         self.on_close = on_close
+        self.victory_text = victory_text
         self.log_offset = 0
         self.title(battle.encounter.title)
         self.transient(parent.winfo_toplevel())
@@ -105,11 +106,14 @@ class BattleWindow(tk.Toplevel):
             self.retry.focus_set()
         else:
             encounter = self.battle.encounter
-            text = f"Victory. Saved {encounter.xp} XP and {encounter.gold} gold."
-            if encounter.promoted_rank:
-                text += f" Promoted to {encounter.promoted_rank.title()}."
-            if not first_clear:
+            if self.victory_text is not None:
+                text = self.victory_text(first_clear)
+            elif not first_clear:
                 text = "Victory. First-clear rewards were already claimed."
+            else:
+                text = f"Victory. Saved {encounter.xp} XP and {encounter.gold} gold."
+                if encounter.promoted_rank:
+                    text += f" Promoted to {encounter.promoted_rank.title()}."
             self.result.configure(text=text)
             self.retry.pack_forget()
             self.back.focus_set()

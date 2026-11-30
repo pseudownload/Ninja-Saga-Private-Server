@@ -20,6 +20,7 @@ Create a profile, enter a character name, and choose **New character**. The sele
 
 Choose **Training Ring** from the selected character after orientation to start the [local battle encounter](local-battle.md).
 Choose **Progression** to spend attribute points, start a rank trial, or manage a division and advanced studies. See the [progression rules](local-progression.md).
+Choose **Mission Room** for [story and daily missions](local-missions.md).
 
 The default save is `Offline Character Workspace/save.sqlite3` under the operating system's local application-data directory. Use `--save <path>` to open a specific database or test with a fresh one. The launcher reads the manifest locally before opening a save. A populated database with unsupported metadata or a mismatched catalog revision is rejected and preserved.
 

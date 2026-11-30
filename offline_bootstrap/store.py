@@ -9,6 +9,7 @@ import re
 import sqlite3
 
 from .battle import Battle, TRAINING
+from .missions import MissionRun
 from .progression import (
     ATTRIBUTES, DIVISIONS, POINTS_PER_LEVEL, STUDIES, UPGRADE_COSTS,
     XP_THRESHOLDS, has_rank, level_for_xp,
@@ -234,7 +235,7 @@ class SaveStore:
         ):
             raise SaveError("This character does not meet the trial requirements.")
 
-    def start_battle(self, profile_id, character_id, encounter):
+    def start_battle(self, profile_id, character_id, encounter, carry=None):
         with self.connection:
             self.connection.execute("BEGIN")
             character = self.character(profile_id, character_id)
@@ -249,7 +250,92 @@ class SaveStore:
         for study_id, level in studies.items():
             attribute = STUDIES[study_id].attribute
             attributes[attribute] = attributes.get(attribute, 0) + level
-        return Battle(character.name, character.level, attributes, encounter)
+        return Battle(character.name, character.level, attributes, encounter, carry)
+
+    def mission_progress(self, character_id, identifier):
+        return self.connection.execute(
+            """SELECT completion_count, last_completed_utc FROM mission_progress
+               WHERE character_id = ? AND mission_id = ?""",
+            (character_id, identifier),
+        ).fetchone()
+
+    def mission_completed(self, character_id, identifier):
+        row = self.mission_progress(character_id, identifier)
+        return row is not None and row[0] > 0
+
+    def mission_limit_reached(self, character_id, mission, now):
+        row = self.mission_progress(character_id, mission.identifier)
+        if not row or row[0] == 0:
+            return False
+        if not mission.daily or row[1] is None:
+            return True
+        return datetime.fromisoformat(row[1]).astimezone(timezone.utc).date() >= now.date()
+
+    def mission_lock_reason(self, character, mission, now=None):
+        if now is None:
+            now = datetime.now(timezone.utc)
+        if character.tutorial_step == ORIENTATION:
+            return "Finish orientation."
+        if character.level < mission.required_level:
+            return f"Requires level {mission.required_level}."
+        prerequisite = mission.prerequisite
+        if prerequisite and not self.mission_completed(character.character_id, prerequisite.identifier):
+            return f"Complete {prerequisite.title} first."
+        if self.mission_limit_reached(character.character_id, mission, now):
+            return "Daily clear recorded. Resets at 00:00 UTC." if mission.daily else "Story complete."
+        return None
+
+    def start_mission(self, profile_id, character_id, mission):
+        character = self.character(profile_id, character_id)
+        reason = self.mission_lock_reason(character, mission)
+        if reason:
+            raise SaveError(reason)
+        solved = bool(mission.puzzle_flag and self.mission_completed(character_id, mission.puzzle_flag))
+        return MissionRun(mission, character_id, solved)
+
+    def align_beacon(self, profile_id, character_id, run):
+        if run.character_id != character_id:
+            raise SaveError("This mission belongs to another character.")
+        run.check_puzzle()
+        mission = run.mission
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            reason = self.mission_lock_reason(self.character(profile_id, character_id), mission)
+            if reason:
+                raise SaveError(reason)
+            if not self.mission_completed(character_id, mission.puzzle_flag):
+                self.record_mission_progress(character_id, mission.puzzle_flag, datetime.now(timezone.utc))
+        run.puzzle_solved = True
+
+    def record_mission_progress(self, character_id, identifier, now):
+        self.connection.execute(
+            """INSERT INTO mission_progress (character_id, mission_id, completion_count, last_completed_utc)
+               VALUES (?, ?, 1, ?)
+               ON CONFLICT (character_id, mission_id) DO UPDATE
+                 SET completion_count = completion_count + 1, last_completed_utc = excluded.last_completed_utc""",
+            (character_id, identifier, now.isoformat()),
+        )
+
+    def claim_mission(self, profile_id, character_id, run):
+        if run.character_id != character_id:
+            raise SaveError("This mission belongs to another character.")
+        if not run.final_victory:
+            raise SaveError("Clear every wave before claiming the mission reward.")
+        mission = run.mission
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            character = self.character(profile_id, character_id)
+            now = datetime.now(timezone.utc)
+            if self.mission_limit_reached(character_id, mission, now):
+                return False
+            reason = self.mission_lock_reason(character, mission, now)
+            if reason:
+                raise SaveError(reason)
+            if mission.puzzle_flag and not self.mission_completed(character_id, mission.puzzle_flag):
+                raise SaveError("Align the beacon before claiming the mission reward.")
+            self.record_mission_progress(character_id, mission.identifier, now)
+            self.grant_rewards(character, mission.xp, mission.gold)
+        return True
 
     def spend_attribute(self, profile_id, character_id, attribute):
         if attribute not in ATTRIBUTES:
@@ -333,21 +419,24 @@ class SaveStore:
                    WHERE mission_progress.completion_count = 0""",
                 (character_id, encounter.mission_id, datetime.now(timezone.utc).isoformat()),
             )
-            xp = character.xp + encounter.xp
-            if xp > 2**63 - 1:
-                raise SaveError("The experience award exceeds the save format's limit.")
-            level = max(character.level, level_for_xp(xp))
-            earned_points = (level - character.level) * POINTS_PER_LEVEL
-            self.connection.execute(
-                """UPDATE characters SET xp = ?, level = ?, rank_id = ?,
-                       free_attribute_points = free_attribute_points + ? WHERE character_id = ?""",
-                (xp, level, encounter.promoted_rank or character.rank_id, earned_points, character_id),
-            )
-            self.connection.execute(
-                """INSERT INTO character_currencies (character_id, currency_id, amount)
-                   VALUES (?, 'gold', ?)
-                   ON CONFLICT (character_id, currency_id) DO UPDATE
-                     SET amount = character_currencies.amount + excluded.amount""",
-                (character_id, encounter.gold),
-            )
+            self.grant_rewards(character, encounter.xp, encounter.gold, encounter.promoted_rank)
         return True
+
+    def grant_rewards(self, character, xp_award, gold, promoted_rank=None):
+        xp = character.xp + xp_award
+        if xp > 2**63 - 1:
+            raise SaveError("The experience award exceeds the save format's limit.")
+        level = max(character.level, level_for_xp(xp))
+        earned_points = (level - character.level) * POINTS_PER_LEVEL
+        self.connection.execute(
+            """UPDATE characters SET xp = ?, level = ?, rank_id = ?,
+                   free_attribute_points = free_attribute_points + ? WHERE character_id = ?""",
+            (xp, level, promoted_rank or character.rank_id, earned_points, character.character_id),
+        )
+        self.connection.execute(
+            """INSERT INTO character_currencies (character_id, currency_id, amount)
+               VALUES (?, 'gold', ?)
+               ON CONFLICT (character_id, currency_id) DO UPDATE
+                 SET amount = character_currencies.amount + excluded.amount""",
+            (character.character_id, gold),
+        )
